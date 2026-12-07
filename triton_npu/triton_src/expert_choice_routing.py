@@ -335,8 +335,19 @@ def _ec_sortkey_f32_c48(GATE, OFFSET, KEY, rows):
 
 
 def ec_sortkey(gate, sample_offsets):
-    """Materialize the [48, T] expert-major sort key in one kernel."""
+    """Materialize the [48, T] expert-major sort key in one kernel.
+
+    ``gate`` is the contiguous FP32 [T, 48] gate matrix and the key is
+    ``gate.transpose(0, 1) - sample_offsets``. ``sample_offsets`` holds one
+    offset per token row as FP32 or int32 on the gate device, shaped [T] or
+    [1, T], and must be contiguous: the kernel reads it through a 1-D pointer.
+    """
     rows = _ec_rows(gate, 1)
+    if sample_offsets.dtype not in (torch.float32, torch.int32):
+        raise ValueError("sample_offsets must have dtype torch.float32 or torch.int32")
+    _require_tensor(sample_offsets, gate, sample_offsets.dtype, "sample_offsets")
+    if sample_offsets.shape not in ((rows,), (1, rows)):
+        raise ValueError("sample_offsets must have shape [T] or [1, T] with one offset per gate row")
     key = gate.new_empty((48, rows))
     if rows:
         _ec_sortkey_f32_c48[(triton.cdiv(rows, 128),)](

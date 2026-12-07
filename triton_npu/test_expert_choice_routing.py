@@ -167,22 +167,83 @@ def test_ec_sortkey(rows):
 
 
 @pytest.mark.parametrize("offset_ndim", [1, 2])
-def test_ec_sortkey_offsets_dtype(offset_ndim):
-    """The offset is read through a 1-D pointer: [T] and [1, T] are equivalent.
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32])
+def test_ec_sortkey_offsets_dtype(dtype, offset_ndim):
+    """Offsets are passed straight to the kernel as int32 or as the gate's FP32.
 
-    Metas cache the offsets in the gate dtype; a bf16 copy must give the same
-    keys as an fp32 one when the values are exactly representable.
+    The routing metas cache them as FP32 [1, T]; an int32 build of the same
+    sample ids must give bit-identical keys.
     """
     rows = 300
     generator = torch.Generator().manual_seed(11)
     gate = torch.rand((rows, 48), generator=generator).to("npu").float()
     values = torch.randint(0, 2, (rows,), generator=generator)
-    offsets = (values * 2).to("npu")
+    offsets = (values * 2).to("npu").to(dtype)
     if offset_ndim == 2:
         offsets = offsets.view(1, rows)
     expected = (gate.transpose(0, 1) - offsets.reshape(1, rows).float()).contiguous()
-    key = ops.ec_sortkey(gate, offsets.to(torch.bfloat16))
+    key = ops.ec_sortkey(gate, offsets)
+    assert key.dtype == torch.float32
     assert torch.equal(key, expected)
+
+
+def _sortkey_case():
+    rows = 64
+    gate = torch.rand((rows, 48), device="npu", dtype=torch.float32)
+    offsets = torch.randint(0, 2, (1, rows), device="npu").float() * 2.0
+    return gate, offsets
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("non-contiguous rows", id="non-contiguous"),
+        pytest.param("wrong length", id="length"),
+        pytest.param("scalar", id="scalar"),
+        pytest.param("[T, 1] instead of [T] or [1, T]", id="column"),
+        pytest.param("bf16 dtype", id="bf16"),
+        pytest.param("int64 dtype", id="int64"),
+        pytest.param("CPU tensor", id="cpu-device"),
+    ],
+)
+def test_ec_sortkey_rejects_bad_offsets(case):
+    """Offsets are read through a 1-D pointer, so a bad layout must fail loudly.
+
+    Without these checks a strided, mis-sized or off-device offset tensor is
+    read as if it were contiguous [T], which silently produces a wrong key.
+    """
+    gate, offsets = _sortkey_case()
+    rows = gate.shape[0]
+    if case == "non-contiguous rows":
+        padded = torch.zeros((rows, 2), device="npu", dtype=torch.float32)
+        padded[:, 0] = offsets[0]
+        bad = padded[:, 0]
+        assert bad.shape == (rows,) and not bad.is_contiguous()
+    elif case == "wrong length":
+        bad = offsets[:, : rows - 1]
+    elif case == "scalar":
+        bad = torch.zeros((), device="npu", dtype=torch.float32)
+    elif case == "[T, 1] instead of [T] or [1, T]":
+        bad = offsets.t()
+    elif case == "bf16 dtype":
+        bad = offsets.to(torch.bfloat16)
+    elif case == "int64 dtype":
+        bad = offsets.to(torch.int64)
+    else:
+        bad = offsets.cpu()
+    with pytest.raises(ValueError):
+        ops.ec_sortkey(gate, bad)
+
+
+def test_ec_sortkey_rejects_longer_offsets():
+    """An offset buffer longer than T is not a valid input either, although its
+    first T entries would be the right ones."""
+    gate, offsets = _sortkey_case()
+    rows = gate.shape[0]
+    longer = torch.cat([offsets.reshape(rows), torch.zeros(1, device="npu")])
+    assert longer.shape == (rows + 1,)
+    with pytest.raises(ValueError):
+        ops.ec_sortkey(gate, longer)
 
 
 def test_ec_sortkey_empty():
