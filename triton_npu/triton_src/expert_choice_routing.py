@@ -17,6 +17,7 @@ __all__ = [
     "ec_owner_map",
     "ec_owner_statistics",
     "ec_normalize_weights",
+    "ec_sortkey",
 ]
 
 
@@ -52,8 +53,17 @@ def _ec_owner_mask_thresholds_f32_rt_c48(VALUES, IDS, KEPT, START, END, MASK,
 @triton.jit(do_not_specialize=['first', 'elements', 'rows', 'capacity', 'BLOCKS',
                                'owners', 'local_experts'])
 def _ec_owner_map_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
-                                      METADATA, BLOCK_COUNTS, first, elements, rows,
-                                      capacity, BLOCKS, owners, local_experts):
+                                      SLOTS, BLOCK_COUNTS, first, elements, rows,
+                                      capacity, BLOCKS, owners, local_experts,
+                                      FLAT_SLOTS: tl.constexpr):
+    """Map owned mask indices to local tokens, raw weights and expert slots.
+
+    FLAT_SLOTS=1: SLOTS is a flat int64 [n] vector,
+        SLOTS[p] = (expert % local_experts) * capacity + slot, i.e. the position
+        of the assignment in the receiver's [num_local_experts, capacity] layout.
+    FLAT_SLOTS=0: SLOTS is an int64 [n, 2] matrix of (local expert, slot), and
+        the host folds it into the flat slot afterwards (pre-fusion behaviour).
+    """
     block = tl.program_id(0)
     position = block * 256 + tl.arange(0, 256)
     active = position < elements
@@ -65,9 +75,13 @@ def _ec_owner_map_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
     raw = tl.load(GATE + token * 48 + expert, active, other=0.0)
     tl.store(LOCAL_IDS + position, (token - first).to(tl.int64), active)
     tl.store(RAW + position, raw, active)
-    tl.store(METADATA + position * 2,
-             (expert % local_experts).to(tl.int64), active)
-    tl.store(METADATA + position * 2 + 1, slot.to(tl.int64), active)
+    if FLAT_SLOTS:
+        tl.store(SLOTS + position,
+                 ((expert % local_experts) * capacity + slot).to(tl.int64), active)
+    else:
+        tl.store(SLOTS + position * 2,
+                 (expert % local_experts).to(tl.int64), active)
+        tl.store(SLOTS + position * 2 + 1, slot.to(tl.int64), active)
     destination = expert // local_experts
     for rank in range(0, owners):
         count = tl.sum((active & (destination == rank)).to(tl.int32), 0)
@@ -211,11 +225,18 @@ def ec_owner_mask_thresholds(
     return EcOwnerMaskThresholds(mask, thresholds, tie)
 
 
-def ec_owner_map(gate, sorted_token_ids, kept_columns, selected_positions, first_token, ep_size):
+def ec_owner_map(gate, sorted_token_ids, kept_columns, selected_positions, first_token, ep_size,
+                 flat_slots=False):
     """Map flat owned mask indices to local tokens, weights and expert slots.
 
     Keep the indices in expert-major order. Counts are [ep_size, blocks];
     each block covers 256 selected positions.
+
+    ``expert_slots`` layout depends on ``flat_slots``:
+      * ``False`` (default, pre-fusion): int64 [n, 2] of (local expert, slot).
+        The host folds it into a flat slot with two slices, a mul and an add.
+      * ``True``: flat int64 [n] ``(expert % local_experts) * capacity + slot``,
+        i.e. the position in the receiver's [num_local_experts, capacity] layout.
     """
     rows = _ec_rows(gate, 1)
     ep_args = _ec_ep_args(ep_size)
@@ -231,12 +252,13 @@ def ec_owner_map(gate, sorted_token_ids, kept_columns, selected_positions, first
     blocks = triton.cdiv(elements, 256)
     local_ids = torch.empty_like(selected_positions)
     weights = gate.new_empty((elements,))
-    slots = selected_positions.new_empty((elements, 2))
+    slots = selected_positions.new_empty((elements,) if flat_slots else (elements, 2))
     counts = gate.new_empty((ep_size, blocks), dtype=torch.int32)
     if elements:
         _ec_owner_map_f32_b256_rt_c48[(blocks,)](
             gate, sorted_token_ids, kept_columns, selected_positions, local_ids, weights,
             slots, counts, first_token, elements, rows, capacity, blocks, *ep_args,
+            FLAT_SLOTS=1 if flat_slots else 0,
             enable_fp_fusion=True,
         )
     return EcOwnerMap(local_ids, weights, slots, counts)
@@ -293,3 +315,31 @@ def ec_normalize_weights(token_ids, raw_weights, weight_sums, assignment_counts,
             enable_fp_fusion=False, multibuffer=False,
         )
     return output
+
+
+# ── Optimization kernels (2026-12 profile-driven). ──
+
+@triton.jit(do_not_specialize=["rows"])
+def _ec_sortkey_f32_c48(GATE, OFFSET, KEY, rows):
+    """Fused [rows, 48] gate -> [48, rows] EC sort key (transpose + offset)."""
+    row = tl.program_id(0) * 128 + tl.arange(0, 128)
+    active = row < rows
+    expert = tl.arange(0, 48)
+    tile_active = active[:, None]
+    gate = tl.load(GATE + row[:, None] * 48 + expert[None, :],
+                   mask=tile_active, other=0.0)
+    offset = tl.load(OFFSET + row, mask=active, other=0.0)
+    key = gate - offset[:, None]
+    tl.store(KEY + expert[None, :] * rows + row[:, None], key,
+             mask=tile_active)
+
+
+def ec_sortkey(gate, sample_offsets):
+    """Materialize the [48, T] expert-major sort key in one kernel."""
+    rows = _ec_rows(gate, 1)
+    key = gate.new_empty((48, rows))
+    if rows:
+        _ec_sortkey_f32_c48[(triton.cdiv(rows, 128),)](
+            gate, sample_offsets, key, rows, enable_fp_fusion=True,
+        )
+    return key
