@@ -52,17 +52,19 @@ def _ec_owner_mask_thresholds_f32_rt_c48(VALUES, IDS, KEPT, START, END, MASK,
 
 @triton.jit(do_not_specialize=['first', 'elements', 'rows', 'capacity', 'BLOCKS',
                                'owners', 'local_experts'])
-def _ec_owner_map_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
-                                      SLOTS, BLOCK_COUNTS, first, elements, rows,
-                                      capacity, BLOCKS, owners, local_experts,
-                                      FLAT_SLOTS: tl.constexpr):
-    """Map owned mask indices to local tokens, raw weights and expert slots.
+def _ec_owner_map_flat_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
+                                       SLOTS, BLOCK_COUNTS, first, elements, rows,
+                                       capacity, BLOCKS, owners, local_experts):
+    """Fused path: SLOTS is a flat int64 [n] vector.
 
-    FLAT_SLOTS=1: SLOTS is a flat int64 [n] vector,
-        SLOTS[p] = (expert % local_experts) * capacity + slot, i.e. the position
-        of the assignment in the receiver's [num_local_experts, capacity] layout.
-    FLAT_SLOTS=0: SLOTS is an int64 [n, 2] matrix of (local expert, slot), and
-        the host folds it into the flat slot afterwards (pre-fusion behaviour).
+    ``SLOTS[p] = (expert % local_experts) * capacity + slot``, i.e. the position
+    of the assignment in the receiver's ``[num_local_experts, capacity]`` layout.
+
+    This is a separate entry point rather than a ``FLAT_SLOTS`` branch of one
+    kernel: the two layouts compile to different binaries while sharing a kernel
+    name, and ``triton_npu/setup.py`` aborts on that with "Multiple binaries
+    found for kernel". The body is duplicated on purpose -- keep the two
+    variants in sync.
     """
     block = tl.program_id(0)
     position = block * 256 + tl.arange(0, 256)
@@ -75,13 +77,41 @@ def _ec_owner_map_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
     raw = tl.load(GATE + token * 48 + expert, active, other=0.0)
     tl.store(LOCAL_IDS + position, (token - first).to(tl.int64), active)
     tl.store(RAW + position, raw, active)
-    if FLAT_SLOTS:
-        tl.store(SLOTS + position,
-                 ((expert % local_experts) * capacity + slot).to(tl.int64), active)
-    else:
-        tl.store(SLOTS + position * 2,
-                 (expert % local_experts).to(tl.int64), active)
-        tl.store(SLOTS + position * 2 + 1, slot.to(tl.int64), active)
+    local_expert = expert % local_experts
+    tl.store(SLOTS + position,
+             (local_expert * capacity + slot).to(tl.int64), active)
+    # ``destination`` is the owning rank, not the local expert id.
+    destination = expert // local_experts
+    for rank in range(0, owners):
+        count = tl.sum((active & (destination == rank)).to(tl.int32), 0)
+        tl.store(BLOCK_COUNTS + rank * BLOCKS + block, count)
+
+
+@triton.jit(do_not_specialize=['first', 'elements', 'rows', 'capacity', 'BLOCKS',
+                               'owners', 'local_experts'])
+def _ec_owner_map_matrix_f32_b256_rt_c48(GATE, IDS, KEPT, POSITIONS, LOCAL_IDS, RAW,
+                                         SLOTS, BLOCK_COUNTS, first, elements, rows,
+                                         capacity, BLOCKS, owners, local_experts):
+    """Pre-fusion path: SLOTS is an int64 [n, 2] matrix of (local expert, slot).
+
+    The host folds it into the flat slot afterwards. Keep the body in sync with
+    ``_ec_owner_map_flat_f32_b256_rt_c48``; only the SLOTS store differs.
+    """
+    block = tl.program_id(0)
+    position = block * 256 + tl.arange(0, 256)
+    active = position < elements
+    origin = tl.load(POSITIONS + position, active, other=0).to(tl.int32)
+    expert = origin // capacity
+    slot = origin % capacity
+    column = tl.load(KEPT + slot, active, other=0).to(tl.int32)
+    token = tl.load(IDS + expert * rows + column, active, other=0).to(tl.int32)
+    raw = tl.load(GATE + token * 48 + expert, active, other=0.0)
+    tl.store(LOCAL_IDS + position, (token - first).to(tl.int64), active)
+    tl.store(RAW + position, raw, active)
+    local_expert = expert % local_experts
+    tl.store(SLOTS + position * 2, local_expert.to(tl.int64), active)
+    tl.store(SLOTS + position * 2 + 1, slot.to(tl.int64), active)
+    # ``destination`` is the owning rank, not the local expert id.
     destination = expert // local_experts
     for rank in range(0, owners):
         count = tl.sum((active & (destination == rank)).to(tl.int32), 0)
@@ -255,10 +285,11 @@ def ec_owner_map(gate, sorted_token_ids, kept_columns, selected_positions, first
     slots = selected_positions.new_empty((elements,) if flat_slots else (elements, 2))
     counts = gate.new_empty((ep_size, blocks), dtype=torch.int32)
     if elements:
-        _ec_owner_map_f32_b256_rt_c48[(blocks,)](
+        kernel = (_ec_owner_map_flat_f32_b256_rt_c48 if flat_slots
+                  else _ec_owner_map_matrix_f32_b256_rt_c48)
+        kernel[(blocks,)](
             gate, sorted_token_ids, kept_columns, selected_positions, local_ids, weights,
             slots, counts, first_token, elements, rows, capacity, blocks, *ep_args,
-            FLAT_SLOTS=1 if flat_slots else 0,
             enable_fp_fusion=True,
         )
     return EcOwnerMap(local_ids, weights, slots, counts)
@@ -321,7 +352,13 @@ def ec_normalize_weights(token_ids, raw_weights, weight_sums, assignment_counts,
 
 @triton.jit(do_not_specialize=["rows"])
 def _ec_sortkey_f32_c48(GATE, OFFSET, KEY, rows):
-    """Fused [rows, 48] gate -> [48, rows] EC sort key (transpose + offset)."""
+    """Fused [rows, 48] gate -> [48, rows] EC sort key, FP32 sample offsets.
+
+    The int32-offset variant is a separate kernel (``_ec_sortkey_i32_c48``):
+    ``OFFSET``'s dtype is part of the Triton cache key but not part of the kernel
+    name, so one definition compiled once per dtype and tripped the duplicate
+    check in ``triton_npu/setup.py``.
+    """
     row = tl.program_id(0) * 128 + tl.arange(0, 128)
     active = row < rows
     expert = tl.arange(0, 48)
@@ -329,6 +366,25 @@ def _ec_sortkey_f32_c48(GATE, OFFSET, KEY, rows):
     gate = tl.load(GATE + row[:, None] * 48 + expert[None, :],
                    mask=tile_active, other=0.0)
     offset = tl.load(OFFSET + row, mask=active, other=0.0)
+    key = gate - offset[:, None]
+    tl.store(KEY + expert[None, :] * rows + row[:, None], key,
+             mask=tile_active)
+
+
+@triton.jit(do_not_specialize=["rows"])
+def _ec_sortkey_i32_c48(GATE, OFFSET, KEY, rows):
+    """Fused [rows, 48] gate -> [48, rows] EC sort key, int32 sample offsets.
+
+    Bit-identical to ``_ec_sortkey_f32_c48`` for integer offsets, which are
+    exactly representable in FP32 over the supported routing window.
+    """
+    row = tl.program_id(0) * 128 + tl.arange(0, 128)
+    active = row < rows
+    expert = tl.arange(0, 48)
+    tile_active = active[:, None]
+    gate = tl.load(GATE + row[:, None] * 48 + expert[None, :],
+                   mask=tile_active, other=0.0)
+    offset = tl.load(OFFSET + row, mask=active, other=0).to(tl.float32)
     key = gate - offset[:, None]
     tl.store(KEY + expert[None, :] * rows + row[:, None], key,
              mask=tile_active)
@@ -350,7 +406,9 @@ def ec_sortkey(gate, sample_offsets):
         raise ValueError("sample_offsets must have shape [T] or [1, T] with one offset per gate row")
     key = gate.new_empty((48, rows))
     if rows:
-        _ec_sortkey_f32_c48[(triton.cdiv(rows, 128),)](
+        kernel = (_ec_sortkey_i32_c48 if sample_offsets.dtype == torch.int32
+                  else _ec_sortkey_f32_c48)
+        kernel[(triton.cdiv(rows, 128),)](
             gate, sample_offsets, key, rows, enable_fp_fusion=True,
         )
     return key
