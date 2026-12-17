@@ -223,3 +223,20 @@ cc_test(
 target_compile_definitions(token_slot_address_translation_test PRIVATE
   TEST_BINARY_DIR="${BINARY_DIR}"
 )
+
+cc_test(
+  NAME
+    token_offset_tile_flags_test
+  SRCS
+    triton_token_offset_tile_flags_test.cpp
+  DEPS
+    GTest::gtest
+    GTest::gtest_main
+    triton_adapter
+    torch
+    torch_npu
+)
+
+target_compile_definitions(token_offset_tile_flags_test PRIVATE
+  TEST_BINARY_DIR="${BINARY_DIR}"
+)

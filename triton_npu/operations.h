@@ -247,4 +247,9 @@ class TokenSlotIndicesOp final : public OperationBase {
   TokenSlotIndicesOp() : OperationBase("token_slot_indices_kernel") {}
 };
 
+class TokenOffsetTileFlagsOp final : public OperationBase {
+ public:
+  TokenOffsetTileFlagsOp() : OperationBase("token_offset_tile_flag_kernel") {}
+};
+
 }  // namespace xllm::kernel::npu

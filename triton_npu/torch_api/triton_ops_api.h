@@ -216,4 +216,11 @@ torch::Tensor npu_token_slot_address_translation(const torch::Tensor& slots,
                                                  const torch::Tensor& mapping,
                                                  int64_t block_size);
 
+torch::Tensor npu_token_offset_tile_flags(const torch::Tensor& offsets,
+                                          const torch::Tensor& indptr,
+                                          const torch::Tensor& lengths,
+                                          const torch::Tensor& tileptr,
+                                          int64_t tile_size,
+                                          int64_t max_tiles_per_seq);
+
 }  // namespace xllm::kernel::npu

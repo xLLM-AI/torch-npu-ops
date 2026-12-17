@@ -216,6 +216,11 @@ class OperationFactory final {
     return get_or_create_with_name<SplitRmsnormRopeOp>(kernel_name);
   }
 
+  TokenOffsetTileFlagsOp& token_offset_tile_flags() {
+    return get_or_create<TokenOffsetTileFlagsOp>(
+        "token_offset_tile_flag_kernel");
+  }
+
  private:
   OperationFactory() = default;
 
