@@ -17,6 +17,19 @@ cc_test(
 
 cc_test(
   NAME
+    packed_page_indices_test
+  SRCS
+    triton_packed_page_indices_test.cpp
+  DEPS
+    GTest::gtest
+    GTest::gtest_main
+    triton_adapter
+    torch
+    torch_npu
+)
+
+cc_test(
+  NAME
     rope_inplace_test
   SRCS
     triton_rope_inplace_test.cpp
@@ -137,6 +150,10 @@ target_compile_definitions(fused_recurrent_gated_delta_rule_test PRIVATE
 )
 
 target_compile_definitions(l2norm_test PRIVATE
+  TEST_BINARY_DIR="${BINARY_DIR}"
+)
+
+target_compile_definitions(packed_page_indices_test PRIVATE
   TEST_BINARY_DIR="${BINARY_DIR}"
 )
 
