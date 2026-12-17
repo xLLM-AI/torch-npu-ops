@@ -206,6 +206,12 @@ npu_split_rmsnorm_rope(torch::Tensor& input,
                        const std::optional<torch::Tensor>& k_bias = std::nullopt,
                        bool bias = false);
 
+// X[R,C] and mapping[B] or [L,B] are contiguous ND int32 NPU tensors.
+// Callers validate values before dispatch: mapping >= 0 and X < B.
+// Negative X entries produce -1. A rank-two mapping retains its layer axis.
+torch::Tensor npu_dense_block_table(const torch::Tensor& x,
+                                    const torch::Tensor& mapping);
+
 torch::Tensor npu_token_slot_address_translation(const torch::Tensor& slots,
                                                  const torch::Tensor& mapping,
                                                  int64_t block_size);
