@@ -30,6 +30,15 @@ namespace xllm::kernel::npu {
 
 torch::Tensor npu_l2norm_last_dim(torch::Tensor& x, double eps = 1e-6);
 
+// Pack the valid prefixes of X[R,C] using mapping[B] or mapping[L,B].
+// Callers supply num_pages == cu[R] so the current stream stays asynchronous.
+// cu starts at zero and each increment must be in [0,C]. Negative logical
+// pages translate to -1. All other active pages must be smaller than B.
+torch::Tensor npu_packed_page_indices(const torch::Tensor& x,
+                                      const torch::Tensor& mapping,
+                                      const torch::Tensor& cu,
+                                      int64_t num_pages);
+
 // Chunk gated delta rule pipeline operators
 torch::Tensor npu_chunk_local_cumsum(
     const torch::Tensor& g,

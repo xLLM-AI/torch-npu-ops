@@ -33,6 +33,16 @@ class RopeInplaceOp final : public OperationBase {
   RopeInplaceOp() : OperationBase("rope_inplace_kernel") {}
 };
 
+class PackedPageTranslateOp final : public OperationBase {
+ public:
+  PackedPageTranslateOp() : OperationBase("packed_page_translate_kernel") {}
+};
+
+class PackedPageIndicesOp final : public OperationBase {
+ public:
+  PackedPageIndicesOp() : OperationBase("packed_page_indices_kernel") {}
+};
+
 class FusedGdnGatingOp final : public OperationBase {
  public:
   FusedGdnGatingOp() : OperationBase("fused_gdn_gating_decode_kernel") {}

@@ -48,6 +48,14 @@ class OperationFactory final {
     return get_or_create<RopeInplaceOp>("rope_inplace_kernel");
   }
 
+  PackedPageTranslateOp& packed_page_translate() {
+    return get_or_create<PackedPageTranslateOp>("packed_page_translate_kernel");
+  }
+
+  PackedPageIndicesOp& packed_page_indices() {
+    return get_or_create<PackedPageIndicesOp>("packed_page_indices_kernel");
+  }
+
   FusedGdnGatingOp& fused_gdn_gating() {
     return get_or_create<FusedGdnGatingOp>("fused_gdn_gating_decode_kernel");
   }
