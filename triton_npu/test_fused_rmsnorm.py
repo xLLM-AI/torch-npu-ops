@@ -72,7 +72,7 @@ def test_indexed_rmsnorm_strided_tables() -> None:
 
 
 def test_a5_indexed_gate_matches_native() -> None:
-    """Cover both sides of the A5 crossover and a partial last core."""
+    """Cover short and long inputs with strided tables and both gated outputs."""
     if not torch.npu.get_device_name(torch.npu.current_device()).startswith("Ascend950"):
         import pytest
 
@@ -85,6 +85,9 @@ def test_a5_indexed_gate_matches_native() -> None:
 
     weight = _input(width)
     gate = _input(3, 6 * width)[:, width : 2 * width]
+    next_weight = _input(width)
+    scale = _input(3, 3 * width)[:, :width]
+    shift = _input(3, 2 * width)[:, width:]
     for rows in (217, 4097):
         value = _input(1, rows, width)
         residual = _input(1, rows, width)
@@ -93,3 +96,67 @@ def test_a5_indexed_gate_matches_native() -> None:
         expected = torch.addcmul(residual, norm, gate.index_select(0, ids).unsqueeze(0))
         actual = ops.indexed_rmsnorm_gate_add(value, weight, gate, residual, ids)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+        hidden, output = ops.indexed_rmsnorm_gate_add_rmsnorm_modulate(
+            value, weight, gate, residual, next_weight, scale, shift, ids
+        )
+        expected_output = ops.indexed_rmsnorm_modulate(expected, next_weight, scale, shift, ids)
+        torch.testing.assert_close(hidden, expected, rtol=0, atol=0)
+        torch.testing.assert_close(output, expected_output, rtol=0, atol=0)
+
+
+def test_a5_indexed_modulate_matches_ada() -> None:
+    """Compare packed tables against the native A5 operator when registered."""
+    import pytest
+
+    ada = getattr(torch.ops.xllm_ops, "ada_rms_norm", None)
+    if ada is None or not torch.npu.get_device_name(torch.npu.current_device()).startswith("Ascend950"):
+        pytest.skip("Requires the A5 xLLM AdaRMSNorm extension")
+
+    width = 6144
+    generator = torch.Generator().manual_seed(12345)
+
+    def _input(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator, dtype=torch.bfloat16).npu()
+
+    weight = _input(width)
+    scale = _input(3, 6 * width)[:, width : 2 * width]
+    shift = _input(3, 2 * width)[:, width:]
+    for rows in (217, 4097):
+        value = _input(1, rows, width)
+        ids = (torch.arange(rows, dtype=torch.int64) // 5 % 3).npu()
+        expected = ada(
+            value, scale.index_select(0, ids).view_as(value),
+            shift.index_select(0, ids).view_as(value), weight, 1e-6,
+        )
+        actual = ops.indexed_rmsnorm_modulate(value, weight, scale, shift, ids)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        # An unused row in one table must not change the indexed result.
+        padded = torch.cat((shift, shift[:1]), dim=0)
+        padded_result = ops.indexed_rmsnorm_modulate(value, weight, scale, padded, ids)
+        torch.testing.assert_close(padded_result, expected, rtol=0, atol=0)
+
+
+def test_a5_halfway_rounding_and_stream_reuse() -> None:
+    "Exercise positive and negative BF16 ties across two streams."
+    import pytest
+
+    if not torch.npu.get_device_name(torch.npu.current_device()).startswith("Ascend950"):
+        pytest.skip("A5 AdaRMSNorm uses CAST_ROUND")
+    # RMSNorm(128) is exactly 1 in FP32. A shift of 2**-8 adds half a BF16 ULP.
+    for stream in (torch.npu.current_stream(), torch.npu.Stream()):
+        with torch.npu.stream(stream):
+            x = torch.full((217, 6144), 128.0, dtype=torch.bfloat16, device="npu")
+            weight = torch.ones_like(x[0])
+            weight[1::2] = -1
+            scale = torch.zeros_like(x[:1])
+            shift = weight[None, :] * (2 ** -8)
+            ids = torch.zeros(x.shape[0], dtype=torch.int64, device=x.device)
+            expected = (weight * (1 + 2 ** -7)).expand_as(x)
+            actual = ops.indexed_rmsnorm_modulate(x, weight, scale, shift, ids)
+            hidden, output = ops.indexed_rmsnorm_gate_add_rmsnorm_modulate(
+                x, weight, scale, x, weight, scale, shift, ids
+            )
+            torch.testing.assert_close(hidden, x, rtol=0, atol=0)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)

@@ -1,7 +1,8 @@
 # Copyright 2026 The xLLM Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Indexed BF16 RMSNorm with native A5 reductions and fused A3 kernels."""
+"""Indexed BF16 RMSNorm and residual operations for Ascend A3 and A5."""
 
+from collections.abc import Callable
 from functools import cache
 
 import torch
@@ -468,54 +469,138 @@ def _rmsnorm_add_rmsnorm_d6144(X: tl.tensor, RESIDUAL: tl.tensor, W: tl.tensor, 
     _rms_plain_tiled(X, RESIDUAL, W, NEXT_W, H, Y, rows, cores, 2)
 
 
-@triton.jit(do_not_specialize=["rows", "gate_stride"])
-def _indexed_gate_add_d6144(
-    NORMALIZED: tl.tensor,
-    RESIDUAL: tl.tensor,
-    GATE: tl.tensor,
-    IDS: tl.tensor,
-    OUTPUT: tl.tensor,
-    rows: tl.tensor,
-    gate_stride: tl.tensor,
+@triton.jit
+def _a5_ada_cast(value: tl.tensor) -> tl.tensor:
+    # AscendC CAST_ROUND rounds halfway cases away from zero. The ordinary
+    # Triton BF16 cast ties to even. Add half a BF16 ULP before truncation.
+    bits = value.to(tl.uint32, bitcast=True)
+    upper = (bits + 0x8000) >> 16
+    upper = tl.where(value != value, 0x7FC0, upper)
+    return upper.to(tl.uint16).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _a5_inverse(a: tl.tensor, b: tl.tensor, c: tl.tensor, GATED: tl.constexpr) -> tl.tensor:
+    # The native RMSNorm folds the tail before reducing. AdaRMSNorm
+    # independently reduces all 96 groups of 64, then combines 64 + 32.
+    first = a * a
+    if GATED:
+        first = first + c * c
+    left = tl.sum(tl.reshape(first, (32, 64)), axis=1)
+    right = tl.sum(tl.reshape(b * b, (32, 64)), axis=1)
+    # Partial sums are nonnegative. The abs prevents collapsing consecutive
+    # reductions into one reduction with a different addition order.
+    total = tl.sum(tl.abs(left), axis=0, keep_dims=True) + tl.sum(tl.abs(right), axis=0, keep_dims=True)
+    if not GATED:
+        tail = tl.sum(tl.reshape(c * c, (32, 64)), axis=1)
+        total += tl.sum(tl.abs(tail), axis=0, keep_dims=True)
+    var = total * (1.0 / 6144) + 1.0e-6
+    inv = tl.rsqrt(var)
+    if GATED:
+        # Recover the rounding error of the square and refine the reciprocal.
+        square = inv * inv
+        err = tl.fma(-var, square, tl.full((1,), 1.0, tl.float32))
+        err = tl.fma(-var, tl.fma(inv, inv, -square), err)
+        inv = tl.where(var == float("inf"), 0.0, tl.fma(inv * 0.5, err, inv))
+    return inv
+
+
+@triton.jit(
+    do_not_specialize_on_alignment=["X", "RESIDUAL", "W", "NEXT_W", "GATE", "SCALE", "SHIFT", "IDS", "H", "Y"],
+    do_not_specialize=["rows", "gate_stride", "scale_stride", "shift_stride", "samples"]
+)
+def _indexed_rmsnorm_a5_d6144(
+    X: tl.tensor, RESIDUAL: tl.tensor, W: tl.tensor, NEXT_W: tl.tensor,
+    GATE: tl.tensor, SCALE: tl.tensor, SHIFT: tl.tensor, IDS: tl.tensor,
+    H: tl.tensor, Y: tl.tensor, rows: tl.tensor, gate_stride: tl.tensor,
+    scale_stride: tl.tensor, shift_stride: tl.tensor, samples: tl.tensor,
+    WITH_GATE: tl.constexpr, MODULATE: tl.constexpr,
 ) -> None:
     pid = tl.program_id(0)
     cores = tl.num_programs(0)
     base = rows // cores
     extra = rows % cores
-    # Disjoint row intervals avoid masks even when rows is not divisible by cores.
     start = pid * base + tl.minimum(pid, extra)
     count = base + (pid < extra).to(tl.int32)
+    lo = tl.arange(0, 2048)
+    mid = 2048 + lo
+    hi = 4096 + lo
+
+    if WITH_GATE:
+        w0 = tl.load(W + lo).to(tl.float32)
+        w1 = tl.load(W + mid).to(tl.float32)
+        w2 = tl.load(W + hi).to(tl.float32)
+    if MODULATE:
+        next0 = tl.load(NEXT_W + lo).to(tl.float32)
+        next1 = tl.load(NEXT_W + mid).to(tl.float32)
+        next2 = tl.load(NEXT_W + hi).to(tl.float32)
     for offset in range(count):
         row = start + offset
         sample = tl.load(IDS + row)
-        for part in tl.static_range(3):
-            col = part * 2048 + tl.arange(0, 2048)
-            pos = row * 6144 + col
-            gate = tl.load(GATE + sample * gate_stride + col).to(tl.float32)
-            normalized = tl.load(NORMALIZED + pos).to(tl.float32)
-            residual = tl.load(RESIDUAL + pos).to(tl.float32)
-            tl.store(OUTPUT + pos, (residual + normalized * gate).to(tl.bfloat16))
+        valid = (sample >= 0) & (sample < samples)
+        tl.device_assert(valid, "sample index outside modulation table")
+        if WITH_GATE:
+            gate = GATE + sample * gate_stride
+            gate0 = tl.load(gate + lo, mask=valid, other=float("nan"))
+            gate1 = tl.load(gate + mid, mask=valid, other=float("nan"))
+            gate2 = tl.load(gate + hi, mask=valid, other=float("nan"))
+        if MODULATE:
+            scale = SCALE + sample * scale_stride
+            shift = SHIFT + sample * shift_stride
+            scale0 = 1.0 + tl.load(scale + lo, mask=valid, other=float("nan")).to(tl.float32)
+            scale1 = 1.0 + tl.load(scale + mid, mask=valid, other=float("nan")).to(tl.float32)
+            scale2 = 1.0 + tl.load(scale + hi, mask=valid, other=float("nan")).to(tl.float32)
+            shift0 = tl.load(shift + lo, mask=valid, other=float("nan"))
+            shift1 = tl.load(shift + mid, mask=valid, other=float("nan"))
+            shift2 = tl.load(shift + hi, mask=valid, other=float("nan"))
+        pos = row * 6144
+        a = tl.load(X + pos + lo).to(tl.float32)
+        b = tl.load(X + pos + mid).to(tl.float32)
+        c = tl.load(X + pos + hi).to(tl.float32)
+        if WITH_GATE:
+            inv = _a5_inverse(a, b, c, True)
+            # Preserve the BF16 boundary between RMSNorm and the gated add.
+            norm0 = (a * inv * w0).to(tl.bfloat16).to(tl.float32)
+            norm1 = (b * inv * w1).to(tl.bfloat16).to(tl.float32)
+            norm2 = (c * inv * w2).to(tl.bfloat16).to(tl.float32)
+            r0 = tl.load(RESIDUAL + pos + lo).to(tl.float32)
+            r1 = tl.load(RESIDUAL + pos + mid).to(tl.float32)
+            r2 = tl.load(RESIDUAL + pos + hi).to(tl.float32)
+            h0 = (r0 + norm0 * gate0.to(tl.float32)).to(tl.bfloat16)
+            h1 = (r1 + norm1 * gate1.to(tl.float32)).to(tl.bfloat16)
+            h2 = (r2 + norm2 * gate2.to(tl.float32)).to(tl.bfloat16)
+            tl.store(H + pos + lo, h0)
+            tl.store(H + pos + mid, h1)
+            tl.store(H + pos + hi, h2)
+            # Normalize exactly the returned residual without reloading H.
+            a = h0.to(tl.float32)
+            b = h1.to(tl.float32)
+            c = h2.to(tl.float32)
+        if MODULATE:
+            inv_next = _a5_inverse(a, b, c, False)
+            y0 = a * inv_next * next0 * scale0 + shift0.to(tl.float32)
+            y1 = b * inv_next * next1 * scale1 + shift1.to(tl.float32)
+            y2 = c * inv_next * next2 * scale2 + shift2.to(tl.float32)
+            tl.store(Y + pos + lo, _a5_ada_cast(y0))
+            tl.store(Y + pos + mid, _a5_ada_cast(y1))
+            tl.store(Y + pos + hi, _a5_ada_cast(y2))
 
 
-def _a5_modulate(
-    value: torch.Tensor,
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    shift: torch.Tensor,
-    row_ids: torch.Tensor,
-    eps: float,
-) -> torch.Tensor:
-    scale = scale.index_select(0, row_ids).view_as(value)
-    shift = shift.index_select(0, row_ids).view_as(value)
-    # Preserve the native reduction order. BF16 rounding differences before
-    # expert selection can change which tokens the experts process.
-    ada = getattr(torch.ops.xllm_ops, "ada_rms_norm", None)
-    if ada is not None:
-        return ada(value, scale, shift, weight, eps)
-    # Standalone torch_npu installations do not register the xLLM extension.
-    x = value.float()
-    norm = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-    return torch.addcmul(shift, (norm * weight.float()).to(value.dtype), 1 + scale)
+@cache
+def _a5_stream_getter() -> Callable[[int], int]:
+    import torch_npu
+
+    # Mirror the Ascend backend's stream lookup without capturing a stream
+    # in the cached launcher. Older torch_npu versions use the regular getter.
+    get_stream = getattr(torch_npu._C, "_npu_getCurrentRawStreamNoWait", None)
+    if get_stream is None:
+        get_stream = getattr(torch_npu._C, "_npu_getCurrentRawStream", None)
+    if get_stream is None:
+        return lambda device: torch.npu.current_stream(device).npu_stream
+    return get_stream
+
+
+_A5_LAUNCHERS: dict[tuple[int, int, bool, bool], Callable[..., None]] = {}
 
 
 def _run_a5(
@@ -528,36 +613,51 @@ def _run_a5(
     tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None,
     row_ids: torch.Tensor | None,
     cores: int,
+    samples: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    import torch_npu
-
     if tables is None:
+        import torch_npu
+
         hidden = residual + torch_npu.npu_rms_norm(value, weight, epsilon=eps)[0]
         if kernel is _rmsnorm_add_rmsnorm_d6144:
             return hidden, torch_npu.npu_rms_norm(hidden, next_weight, epsilon=eps)[0]
         return hidden, hidden
 
     assert row_ids is not None
-    if kernel is _indexed_rmsnorm_modulate_d6144:
-        output = _a5_modulate(value, weight, tables[0], tables[1], row_ids, eps)
-        return output, output
-
-    gate, scale, shift = tables
-    normalized = torch_npu.npu_rms_norm(value, weight, epsilon=eps)[0]
-    rows = row_ids.numel()
-    # A5 measurements at width 6144 show launch overhead dominates up to
-    # 2048 rows. The indexed kernel wins from the 4096-row sample onward.
-    if rows < 4096:
-        hidden = torch.addcmul(residual, normalized, gate.index_select(0, row_ids).view_as(value))
+    with_gate = kernel is not _indexed_rmsnorm_modulate_d6144
+    modulate = kernel is not _indexed_rmsnorm_gate_add_d6144
+    if with_gate:
+        gate, scale, shift = tables
     else:
-        hidden = torch.empty_like(value)
-        _indexed_gate_add_d6144[(min(rows, cores),)](
-            normalized, residual, gate, row_ids, hidden, rows, gate.stride(0), enable_fp_fusion=False,
-        )
-    del normalized
-    if kernel is _indexed_rmsnorm_gate_add_rmsnorm_modulate_d6144:
-        return hidden, _a5_modulate(hidden, next_weight, scale, shift, row_ids, eps)
-    return hidden, hidden
+        # The standalone modulation uses the first weight and no gate.
+        scale, shift, gate = tables
+        next_weight = weight
+
+    rows = row_ids.numel()
+    output = torch.empty_like(value)
+    hidden = torch.empty_like(value) if with_gate and modulate else output
+    # All data tensors have validated dtypes and all size arguments are
+    # unspecialized int32. Cache only the launcher, never tensors or streams.
+    blocks = min(rows, cores)
+    args = (
+        value, residual, weight, next_weight, gate, scale, shift, row_ids,
+        hidden, output, rows, gate.stride(0), scale.stride(0), shift.stride(0), samples,
+    )
+    device = value.device.index
+    key = (device, blocks, with_gate, modulate)
+    launch = _A5_LAUNCHERS.get(key)
+    if launch is None:
+        with torch.npu.device(device):
+            compiled = _indexed_rmsnorm_a5_d6144[(blocks,)](
+                *args, WITH_GATE=with_gate, MODULATE=modulate, enable_fp_fusion=False,
+            )
+        _A5_LAUNCHERS[key] = compiled[(blocks, 1, 1)]
+    elif torch.npu.current_device() == device:
+        launch(*args, stream=_a5_stream_getter()(device))
+    else:
+        with torch.npu.device(device):
+            launch(*args, stream=_a5_stream_getter()(device))
+    return hidden, output
 
 
 def _run_rms(
@@ -579,29 +679,44 @@ def _run_rms(
         raise ValueError("Fused RMSNorm requires contiguous [T, 6144] or [B, T, 6144] input")
     if eps != 1e-6 or value.numel() > (2**31 - 1) - cores * 6144:
         raise ValueError("Fused RMSNorm requires eps=1e-6 and int32 indexing")
-    for name, tensor in (("weight", weight), ("next_weight", next_weight)):
+    weights = (("weight", weight), ("next_weight", next_weight))
+    if not is_a3 and next_weight is weight:
+        weights = weights[:1]
+    for name, tensor in weights:
         _require_tensor(tensor, value, torch.bfloat16, name)
         if tensor.shape != (6144,):
             raise ValueError(f"{name} must have shape [6144]")
-    _require_tensor(residual, value, torch.bfloat16, "residual")
-    if residual.shape != value.shape:
-        raise ValueError("residual must match the input shape")
+    if is_a3 or residual is not value:
+        _require_tensor(residual, value, torch.bfloat16, "residual")
+        if residual.shape != value.shape:
+            raise ValueError("residual must match the input shape")
 
     rows = value.numel() // 6144
     strides = (0, 0, 0)
+    samples = 2**31 - 1
     if tables is not None:
         _require_tensor(row_ids, value, torch.int64, "row_ids")
         if row_ids.shape != (rows,):
             raise ValueError("row_ids must have one index per input row")
-        for table in tables:
+        # Indexed single-output calls pad unused slots with the first table.
+        # Validate each distinct input once, including its row stride.
+        used = tables
+        if not is_a3 and not two_outputs:
+            used = tables[:2] if kernel is _indexed_rmsnorm_modulate_d6144 else tables[:1]
+        for table in used:
             _require_tensor(table, value, torch.bfloat16, "modulation table", contiguous=False)
-            if (table.ndim != 2 or table.shape[0] == 0 or table.shape[1] != 6144
-                    or table.stride(1) != 1 or not 6144 <= table.stride(0) < 2**31):
+            shape = table.shape
+            stride = table.stride()
+            if (len(shape) != 2 or shape[0] == 0 or shape[1] != 6144
+                    or stride[1] != 1 or not 6144 <= stride[0] < 2**31):
                 raise ValueError("modulation table must have shape [N, 6144] and contiguous rows")
-        strides = tuple(table.stride(0) for table in tables)
+            if not is_a3:
+                samples = min(samples, shape[0])
+        if is_a3:
+            strides = tuple(table.stride(0) for table in tables)
 
     if rows and not is_a3:
-        return _run_a5(kernel, value, weight, residual, next_weight, eps, tables, row_ids, cores)
+        return _run_a5(kernel, value, weight, residual, next_weight, eps, tables, row_ids, cores, samples)
 
     output = torch.empty_like(value)
     hidden = torch.empty_like(value) if two_outputs else output
